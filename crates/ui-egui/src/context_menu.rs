@@ -1459,7 +1459,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let anything_hidden =
             can_unisolate || !app.session.visibility.hidden_sketches.is_empty() || !app.session.visibility.hidden_folders.is_empty();
-        v.push(act("ui.showAll", "Show All", "eye").on(anything_hidden));
+        let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
+        v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        // Flips what shows and what is hidden, for working on the hidden parts and back.
+        v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
         // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
         let key = crate::keymap::display_for(app, "browser.unisolate").unwrap_or_default();
         v.push(act("ui.unisolate", "Exit Isolation", "eye").key(&key).on(can_unisolate || isolating(app)));

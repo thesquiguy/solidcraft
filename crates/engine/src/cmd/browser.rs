@@ -231,6 +231,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with visible:true and unisolate:true: puts back what the isolates hid; with nothing isolated it is an error and shows nothing"),
+    CommandSpec::new("browser.show_all", "Show All", crate::checked!("browser.show_all", show_all))
+        .icon("eye")
+        .key("Ctrl+Shift+U")
+        .contract(&TOGGLE_CONTRACT)
+        .output(output_schema_for::<BrowserVisibilityResult>)
+        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: every body, placement, sketch, construction item, origin item, joint, folder and group shows, and no Isolate is in effect; one undo step"),
+    CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
+        .icon("eye")
+        .key("Ctrl+Shift+B")
+        .contract(&TOGGLE_CONTRACT)
+        .output(output_schema_for::<BrowserVisibilityResult>)
+        .params(
+        "(no parameters) everything Show All would show (bodies, placements, sketches, construction geometry, origin items, joints) \
+         is hidden if it shows now and shown if it is hidden, in one undo step; what shows is judged with its folders and placements. \
+         Ends any Isolate. Run again with nothing changed in between, it puts back the view exactly as it was",
+    ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
@@ -905,6 +921,112 @@ fn unisolate_all(s: &mut Session, _p: &Value) -> Result<Value> {
         return Err(bad("browser.unisolate", "nothing is isolated"));
     }
     visibility(s, &json!({"visible": true, "unisolate": true}))
+}
+
+/// `browser.show_all`: Show All, for its key.
+fn show_all(s: &mut Session, _p: &Value) -> Result<Value> {
+    visibility(s, &json!({"folder": "all", "visible": true}))
+}
+
+/// The view before a `browser.swap_visibility` and the one it left, so that a second swap with
+/// nothing changed in between puts back the first exactly: its hidden folders, placements and
+/// Isolate, which a swap works out again item by item.
+#[derive(Debug)]
+pub(crate) struct SwapMemory {
+    before: solidcraft_doc::Visibility,
+    after: solidcraft_doc::Visibility,
+}
+
+/// `browser.swap_visibility`: Swap Shown and Hidden. Everything Show All covers ends in the
+/// other state from the one it is seen in now: a body in a hidden placement or folder counts as
+/// hidden, so it is shown. The new view hides folders nowhere; it hides a placement whole where
+/// everything in it is to be hidden, and items one by one elsewhere.
+fn swap_visibility(s: &mut Session, _p: &Value) -> Result<Value> {
+    let cmd = "browser.swap_visibility";
+    if let Some(memory) = s.swap_memory.take()
+        && memory.after == s.visibility
+    {
+        let SwapMemory { before, .. } = *memory;
+        s.visibility = before;
+        s.refresh_display();
+        let visibility = VisibilityState::from(&s.visibility);
+        return reply(cmd, BrowserVisibilityResult { visible: true, changed: None, isolated: None, visibility, param_warnings: Vec::new() });
+    }
+    let before = s.visibility.clone();
+    // What shows now, worked out in full before anything changes.
+    let st = s.model.state();
+    let bodies: Vec<(String, Vec<u64>, bool)> = s
+        .doc
+        .body_frames_with_source(&st)
+        .into_iter()
+        .map(|(name, _, _, path, _)| {
+            let shown = s.body_visible(&name);
+            (name, path, shown)
+        })
+        .collect();
+    // The sketch being edited is drawn whatever its eye says, so it keeps its state.
+    let open = [s.active_sketch, s.feature_edit_sketch];
+    let sketches: Vec<(u64, bool)> =
+        st.sketches.iter().map(|x| x.feature).filter(|id| !open.contains(&Some(*id))).map(|id| (id, crate::view::sketch_shown(s, id))).collect();
+    let construction: Vec<(String, u64, bool)> =
+        s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| (f.name.clone(), f.component, s.construction_visible(&f.name))).collect();
+    let origin_folder = s.visibility.origin_hidden != Some(true) && !s.folder_hidden("c0/origin");
+    let origin: Vec<(String, bool)> =
+        crate::origins::ITEMS.iter().map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n))).collect();
+    let joints: Vec<(u64, bool)> = s.doc.assembly.joints.iter().map(|j| (j.id, s.joint_drawn(j.id))).collect();
+
+    // The placements where a sketch or construction item that is to show is drawn: hiding one of
+    // them whole would hide it too.
+    let feature_component = |id: u64| s.doc.feature(id).map_or(0, |f| f.component);
+    let mut keep: Vec<Vec<u64>> =
+        sketches.iter().filter(|(_, shown)| !shown).map(|(id, _)| feature_component(*id)).filter(|c| *c != 0).map(|c| s.feature_path(c)).collect();
+    keep.extend(construction.iter().filter(|(_, c, shown)| !shown && *c != 0).map(|(_, c, _)| s.feature_path(*c)));
+    // The outermost placements to hide whole: each holds a body and every body in it shows now.
+    let mut placements: Vec<Vec<u64>> = s.doc.placements().into_iter().map(|(_, path, _)| path).filter(|path| !path.is_empty()).collect();
+    placements.sort_by_key(Vec::len);
+    placements.dedup();
+    let mut hidden_occurrences: Vec<Vec<u64>> = Vec::new();
+    for path in placements {
+        if hidden_occurrences.iter().any(|h| path.starts_with(h)) || keep.iter().any(|k| k.starts_with(&path)) {
+            continue;
+        }
+        let mut inside = bodies.iter().filter(|(_, at, _)| at.starts_with(&path)).peekable();
+        if inside.peek().is_some() && inside.all(|(_, _, shown)| *shown) {
+            hidden_occurrences.push(path);
+        }
+    }
+    let hidden_bodies: Vec<String> = bodies
+        .iter()
+        .filter(|(_, at, shown)| *shown && !hidden_occurrences.iter().any(|h| at.starts_with(h)))
+        .map(|(name, ..)| name.clone())
+        .collect();
+
+    let split = |items: Vec<(Shown, bool)>| -> (Vec<Shown>, Vec<Shown>) {
+        let (was_shown, was_hidden): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, shown)| *shown);
+        (was_shown.into_iter().map(|(it, _)| it).collect(), was_hidden.into_iter().map(|(it, _)| it).collect())
+    };
+    let mut items: Vec<(Shown, bool)> = sketches.iter().map(|(id, shown)| (Shown::Sketch(*id), *shown)).collect();
+    items.extend(construction.iter().map(|(name, _, shown)| (Shown::Origin(name.clone()), *shown)));
+    items.extend(origin.iter().map(|(name, shown)| (Shown::Origin(name.clone()), *shown)));
+    items.extend(joints.iter().map(|(id, shown)| (Shown::Joint(*id), *shown)));
+    let changed = bodies.len() + items.len();
+    let show_origin = origin.iter().any(|(_, shown)| !shown);
+    let (to_hide, to_show) = split(items);
+
+    let v = &mut s.visibility;
+    v.hidden_folders.clear();
+    v.before_isolate = None;
+    v.hidden_occurrences = hidden_occurrences;
+    v.hidden_bodies = hidden_bodies;
+    if show_origin && v.origin_hidden == Some(true) {
+        v.origin_hidden = Some(false);
+    }
+    set_items_visible(s, &to_hide, false);
+    set_items_visible(s, &to_show, true);
+    s.refresh_display();
+    s.swap_memory = Some(Box::new(SwapMemory { before, after: s.visibility.clone() }));
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(cmd, BrowserVisibilityResult { visible: true, changed: Some(changed), isolated: None, visibility, param_warnings: Vec::new() })
 }
 
 fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
@@ -6175,5 +6297,74 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    /// Which bodies show, by world name.
+    fn shown_bodies(s: &Session) -> Vec<String> {
+        s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect()
+    }
+
+    /// Swap Shown and Hidden: what shows is hidden and what is hidden shows, bodies, sketches and
+    /// origin items alike, in one undo step; swapped again it is the view it was, exactly.
+    #[test]
+    fn swap_visibility_flips_everything_and_back() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Spare"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = s.model.state().sketches[0].feature;
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/sketches"], "visible": false}));
+        assert!(!crate::view::sketch_shown(&s, sketch));
+        let start = s.visibility.clone();
+        let undo = s.undo.len();
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), ["A"]);
+        assert!(crate::view::sketch_shown(&s, sketch), "the sketch its folder hid shows");
+        assert!(s.visibility.hidden_folders.is_empty(), "the swap hides no folder");
+        assert!(
+            crate::origins::ITEMS.iter().all(|o| !s.construction_visible(o) || s.visibility.hidden_origin.iter().any(|h| h == o)),
+            "the origin is hidden"
+        );
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(s.visibility, start, "swapped back, the view is exactly as it was, its hidden folder too");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown_bodies(&s), ["A"], "undo goes back to the swapped view");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, start);
+        // Changed in between, a swap works the view out again: still the other way round.
+        run(&mut s, "browser.swap_visibility", json!({}));
+        run(&mut s, "browser.visibility", json!({"items": ["B"], "visible": true}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(shown_bodies(&s).is_empty(), "A and B both showed, so both are hidden");
+        assert!(!crate::view::sketch_shown(&s, sketch));
+        // And with nothing hidden, everything is.
+        run(&mut s, "browser.show_all", json!({}));
+        assert_eq!(shown_bodies(&s), ["A", "B"]);
+        assert!(s.execute("browser.swap_visibility", &json!({"items": ["A"]})).is_err(), "it takes no parameters");
+    }
+
+    /// A placement hidden whole comes back whole, the rest is hidden by placement where it can be,
+    /// and a swap ends an Isolate.
+    #[test]
+    fn swap_visibility_hides_whole_placements_and_ends_isolate() {
+        let (mut s, first, second) = placed_twice();
+        run(&mut s, "browser.visibility", json!({"paths": [first.clone()], "visible": false}));
+        assert_eq!(shown_bodies(&s), [COPY, "Root"]);
+        let start = s.visibility.clone();
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown_bodies(&s), ["KB"]);
+        assert_eq!(s.visibility.hidden_occurrences, [second], "the copy's placement is hidden whole");
+        assert_eq!(s.visibility.hidden_bodies, ["Root"]);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(s.visibility, start);
+        // An Isolate ends: Exit Isolation has nothing left to put back.
+        run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": true, "isolate": true}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.before_isolate.is_none());
+        assert_eq!(shown_bodies(&s), ["KB", COPY]);
+        assert_eq!(s.visibility.hidden_occurrences, Vec::<Vec<u64>>::new());
+        assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
     }
 }
