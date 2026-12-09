@@ -6299,7 +6299,7 @@ mod tests {
         });
     }
 
-    /// Which bodies show, by world name.
+    /// Which bodies show, by world name, sorted.
     fn shown_bodies(s: &Session) -> Vec<String> {
         let mut shown: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
         shown.sort();
@@ -6352,10 +6352,7 @@ mod tests {
     fn swap_visibility_hides_whole_placements_and_ends_isolate() {
         let (mut s, first, second) = placed_twice();
         run(&mut s, "browser.visibility", json!({"paths": [first.clone()], "visible": false}));
-        assert_eq!(
-            shown_bodies(&s),
-            [COPY, "Root"].map(String::from).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
-        );
+        assert_eq!(shown_bodies(&s), [COPY, "Root"]);
         let start = s.visibility.clone();
         run(&mut s, "browser.swap_visibility", json!({}));
         assert_eq!(shown_bodies(&s), ["KB"]);
@@ -6367,10 +6364,7 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": true, "isolate": true}));
         run(&mut s, "browser.swap_visibility", json!({}));
         assert!(s.visibility.before_isolate.is_none());
-        assert_eq!(
-            shown_bodies(&s),
-            ["KB", COPY].map(String::from).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
-        );
+        assert_eq!(shown_bodies(&s), ["KB", COPY]);
         assert_eq!(s.visibility.hidden_occurrences, Vec::<Vec<u64>>::new());
         assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
     }
