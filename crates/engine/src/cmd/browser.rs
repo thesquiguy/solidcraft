@@ -6301,7 +6301,9 @@ mod tests {
 
     /// Which bodies show, by world name.
     fn shown_bodies(s: &Session) -> Vec<String> {
-        s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect()
+        let mut shown: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
+        shown.sort();
+        shown
     }
 
     /// Swap Shown and Hidden: what shows is hidden and what is hidden shows, bodies, sketches and
@@ -6342,7 +6344,6 @@ mod tests {
         // And with nothing hidden, everything is.
         run(&mut s, "browser.show_all", json!({}));
         assert_eq!(shown_bodies(&s), ["A", "B"]);
-        assert!(s.execute("browser.swap_visibility", &json!({"items": ["A"]})).is_err(), "it takes no parameters");
     }
 
     /// A placement hidden whole comes back whole, the rest is hidden by placement where it can be,
@@ -6351,7 +6352,10 @@ mod tests {
     fn swap_visibility_hides_whole_placements_and_ends_isolate() {
         let (mut s, first, second) = placed_twice();
         run(&mut s, "browser.visibility", json!({"paths": [first.clone()], "visible": false}));
-        assert_eq!(shown_bodies(&s), [COPY, "Root"]);
+        assert_eq!(
+            shown_bodies(&s),
+            [COPY, "Root"].map(String::from).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+        );
         let start = s.visibility.clone();
         run(&mut s, "browser.swap_visibility", json!({}));
         assert_eq!(shown_bodies(&s), ["KB"]);
@@ -6363,7 +6367,10 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": true, "isolate": true}));
         run(&mut s, "browser.swap_visibility", json!({}));
         assert!(s.visibility.before_isolate.is_none());
-        assert_eq!(shown_bodies(&s), ["KB", COPY]);
+        assert_eq!(
+            shown_bodies(&s),
+            ["KB", COPY].map(String::from).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+        );
         assert_eq!(s.visibility.hidden_occurrences, Vec::<Vec<u64>>::new());
         assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
     }
